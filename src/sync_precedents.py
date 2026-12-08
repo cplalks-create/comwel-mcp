@@ -14,27 +14,36 @@ import sys
 from datetime import datetime
 from typing import Callable
 
-from api_client import ComwelApiError, ComwelClient
+from api_client import ComwelApiError, ComwelClient, patiently
 from store import Store, now_text
 
 PAGE_SIZE = 1000
 
 
-def sync_precedents(client: ComwelClient, store: Store,
-                    progress: Callable[[int, int], None] | None = None) -> dict[str, object]:
-    """판례 전체를 받아 보관본을 바꾼다. 받은 건수가 API 총건수보다 적으면 바꾸지 않는다."""
-    total, first = client.precedent_page(1, PAGE_SIZE)
+def sync_precedents(client: ComwelClient, store: Store, progress: Callable[[int, int], None] | None = None,
+                    heartbeat: Callable[[], object] | None = None) -> dict[str, object]:
+    """판례 전체를 받아 보관본을 바꾼다. 받은 건수가 API 총건수보다 적으면 바꾸지 않는다.
+
+    progress(받은 쪽, 전체 쪽)는 진행 표시, heartbeat()는 '아직 받는 중' 신호(잠금 파일 갱신)다.
+    한 쪽이 일시 오류로 실패하면 기다렸다 다시 받는다(patiently).
+    """
+    def beat(page: int = 0, pages: int = 0) -> None:
+        """한 쪽을 받을 때마다 신호를 보내고 진행을 알린다."""
+        if heartbeat:
+            heartbeat()
+        if progress and page:
+            progress(page, pages)
+
+    total, first = patiently(lambda: client.precedent_page(1, PAGE_SIZE), beat)
     if total <= 0:
         raise ComwelApiError("판례 총건수가 0으로 왔습니다. 잠시 뒤 다시 시도해 주세요.")
     pages = math.ceil(total / PAGE_SIZE)
     rows = list(first)
-    if progress:
-        progress(1, pages)
+    beat(1, pages)
     for page in range(2, pages + 1):
-        _, items = client.precedent_page(page, PAGE_SIZE)
+        _, items = patiently(lambda: client.precedent_page(page, PAGE_SIZE), beat)
         rows.extend(items)
-        if progress:
-            progress(page, pages)
+        beat(page, pages)
     if len(rows) < total:
         raise ComwelApiError(
             f"판례를 다 받지 못했습니다(받은 {len(rows):,}건 / 총 {total:,}건). 기존 보관본을 그대로 둡니다."

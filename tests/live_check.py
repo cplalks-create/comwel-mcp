@@ -17,6 +17,8 @@ CALLS = [
     ("search_disease_rulings", {"keywords": "조리흄", "size": 2}),
     ("search_disease_rulings", {"keywords": "조리흄 폐암", "result": "인정", "size": 2}),
     ("search_disease_rulings", {"industry": "학교", "disease": "악성신생물(직업성 암 포함)", "size": 1}),
+    ("search_disease_rulings", {"keywords": "형틀목수|형틀목공|거푸집", "diagnosis": "무릎|슬관절|반월상|반달연골",
+                                "result": "인정", "year_from": 2020, "size": 2}),
     ("get_disease_ruling", {"case_number": "__FIRST_JIL__"}),
     ("search_precedents", {"keywords": "조리흄 폐암", "size": 3}),
     ("get_precedent", {"case_number": "2018누10708"}),
@@ -35,6 +37,7 @@ CALLS = [
     ("list_codes", {"source": "판례"}),
     ("list_codes", {"source": "판정서"}),
     ("list_codes", {"source": "심사결정서"}),
+    ("precedent_update_log", {}),
 ]
 
 

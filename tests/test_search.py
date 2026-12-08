@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from search import compact, matches, parse_query, snippets, verify_quote  # noqa: E402
+from search import compact, flat, fold, head_of, matches, order_text, parse_query, snippets, verify_quote  # noqa: E402
 
 ORIGINAL = (
     "이 법원이 이 사건에 관하여 설시할 이유는 아래와 같이 추가하는 외에는 제1심판결의 이유 부분 기재와 같으므로, "
@@ -15,22 +15,58 @@ ORIGINAL = (
 
 
 def test_parse_query_and_exclude_and_phrase() -> None:
-    """AND·제외어·따옴표 구절을 나눈다."""
+    """AND·제외어·따옴표 구절을 나눈다(낱말 하나가 묶음 하나)."""
     inc, exc = parse_query('조리흄 폐암 -흡연 "업무상 재해"')
-    assert inc == ["조리흄", "폐암", "업무상 재해"]
+    assert inc == [["조리흄"], ["폐암"], ["업무상 재해"]]
+    assert flat(inc) == ["조리흄", "폐암", "업무상 재해"]
     assert exc == ["흡연"]
+
+
+def test_parse_query_or_groups() -> None:
+    """낱말|낱말 은 한 묶음(또는). | 앞뒤를 띄어 써도, 구절을 섞어도, 전각 ｜ 를 써도 같다."""
+    inc, exc = parse_query('형틀목수|"형틀 목공"|거푸집 무릎 | 슬관절 -흡연|음주')
+    assert inc == [["형틀목수", "형틀 목공", "거푸집"], ["무릎", "슬관절"]]
+    assert exc == ["흡연", "음주"]
+    assert parse_query("무릎｜슬관절")[0] == [["무릎", "슬관절"]]
+    # 빈 조각은 버린다
+    assert parse_query("무릎||슬관절| |")[0] == [["무릎", "슬관절"]]
+    assert parse_query("|") == ([], [])
 
 
 def test_parse_query_smart_quotes_and_broken_quote() -> None:
     """둥근 따옴표와 짝 안 맞는 따옴표도 처리한다."""
-    assert parse_query("“업무상 재해” 과로")[0] == ["업무상 재해", "과로"]
-    assert parse_query('"업무상 재해 과로')[0] == ["업무상", "재해", "과로"]
+    assert parse_query("“업무상 재해” 과로")[0] == [["업무상 재해"], ["과로"]]
+    assert parse_query('"업무상 재해 과로')[0] == [["업무상"], ["재해"], ["과로"]]
 
 
 def test_parse_query_empty() -> None:
     """빈 검색어."""
     assert parse_query("") == ([], [])
-    assert parse_query("  -  ") == (["-"], [])
+    assert parse_query("  -  ") == ([["-"]], [])
+
+
+def test_matches_or_groups_and_case() -> None:
+    """묶음마다 하나만 있으면 되고, 영문 대소문자는 가리지 않는다."""
+    body = fold("형틀 목공으로 일하며 MRI 검사에서 반월상 연골 파열")
+    assert matches(body, [["형틀목수", "형틀목공"], ["무릎", "반월상"]], [])
+    assert not matches(body, [["형틀목수", "거푸집"], ["반월상"]], [])
+    assert matches(body, [["mri"]], []) and matches(body, [["M R I"]], [])
+    assert not matches(body, [["반월상"]], ["mri"])
+
+
+def test_order_text_and_head_of() -> None:
+    """주문 부분을 떼어 내고, 주문에 상병명이 없으면(유족 사건) 신청내용을 더한다."""
+    ruling = ("주문\n\t신청인이 요양급여 신청한 상병 “우측 슬관절 내측 반월상 연골 파열”은 업무상 질병으로 인정한다.\n"
+              "\t청구취지\n\t(2021.07.08.)\n\t신청내용\n\t과거 요추 추간판 탈출증으로 치료받은 적이 있다.\n\t신청인주장\n\t…")
+    assert order_text(ruling).startswith("신청인이 요양급여 신청한 상병") and "청구취지" not in order_text(ruling)
+    assert "슬관절내측반월상연골파열" in head_of(ruling)
+    assert "추간판" not in head_of(ruling)            # 본문에만 스친 과거 병력은 상병으로 보지 않는다
+    death = ("주문\n\t청구인이 유족급여 청구한 고인의 사망은 업무상 사망으로 불인정 한다.\n\t청구취지\n\t(2017.9.28.)\n"
+             "\t신청내용\n\t고인은 ‘자발성 뇌교출혈’로 사망하였다.\n\t신청인주장\n\t장시간 근무로 과로하였다.")
+    assert "자발성뇌교출혈" in head_of(death) and "장시간근무" not in head_of(death)
+    # 심사결정서(맨 앞에 깨진 글자가 붙은 경우 포함)·형식이 다른 글
+    assert order_text("？\n주문\n  청구인의 심사청구를 기각한다.\n\n청구취지\n  …") == "청구인의 심사청구를 기각한다."
+    assert head_of("") == "" and order_text("형식이 다른 글") == "형식이 다른 글"
 
 
 def test_matches_ignores_whitespace() -> None:

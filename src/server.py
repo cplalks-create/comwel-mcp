@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import sys
 import threading
-from collections import OrderedDict
+from collections import Counter, OrderedDict
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Callable, Literal
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -24,18 +25,18 @@ import pdf_export  # noqa: E402
 import update_check  # noqa: E402
 from api_client import ComwelApiError, ComwelClient  # noqa: E402
 from pdf_export import BrowserNotFound, PdfError, SiteUnavailable  # noqa: E402
-from search import compact, matches, parse_query, snippets  # noqa: E402
+from search import WHITESPACE, compact, flat, fold, head_of, matches, order_text, parse_query, snippets  # noqa: E402
 from search import verify_quote as check_quote  # noqa: E402
-from store import Store  # noqa: E402
-from sync_precedents import sync_precedents  # noqa: E402
+from store import Store, case_year  # noqa: E402
+from sync_archives import LABELS, sync_one  # noqa: E402
 
-SCAN_LIMIT = 3000          # 여러 단어 검색 시 공단 서버에서 훑어 오는 최대 건수
+SCAN_LIMIT = 3000          # (보관본이 없을 때) 여러 단어 검색 시 공단 서버에서 훑어 오는 최대 건수
 SCAN_PAGE = 1000
 MAX_SIZE = 50
 MAX_PDF = 20               # save_pdf 한 번에 저장하는 최대 건수(공단 사이트 부담 방지)
 SOURCE_PAN = "출처: 근로복지공단 「산재보험 판례 판결문 조회 서비스」(공공데이터포털 OpenAPI), PC 보관본"
 
-# 결정서류(공단 서버 실시간 조회) 종류별 표시 정보
+# 결정서류(질병판정서·심사결정서) 종류별 표시 정보
 CASES: dict[str, dict[str, str]] = {
     "jilbyeong": {
         "name": "질병판정서",
@@ -58,15 +59,27 @@ CASES: dict[str, dict[str, str]] = {
 }
 VERIFY_SOURCES = {"판정서": "jilbyeong", "심사결정서": "simsa"}
 
-INSTRUCTIONS = """근로복지공단 공개 자료 3종을 조회한다.
-- 질병판정서: 업무상질병판정위원회 판정서(약 6만 건). 공단 서버에서 바로 검색한다.
-- 심사결정서: 공단 산재보험 심사청구(소송 전 불복 단계) 결정서(공개 3,000건). 공단 서버에서 바로 검색한다.
+INSTRUCTIONS = """근로복지공단 공개 자료 3종을 PC 보관본에서 검색한다(전체를 받아 두고 그 안에서 찾는다).
+- 질병판정서: 업무상질병판정위원회 판정서(약 6만 건).
+- 심사결정서: 공단 산재보험 심사청구(소송 전 불복 단계) 결정서(공개 3,000건).
   공개분은 2017년 접수 사건 중 사건번호 20170006001~20170009097 구간의 3,000건뿐이다(원처분 대부분 2017년, 결정 2017~2018년).
   2018년 이후 사건은 이 API에 없다. 최근 경향으로 일반화하지 말고, 최근 사례가 필요하면 공단 홈페이지 [실무자료]의
   연도별 「심사결정사례집」(PDF)을 사용자가 내려받아 주도록 안내한다(공단 홈페이지는 자동 수집 금지).
-- 산재 판례: 근로복지공단이 당사자인 산재 소송 판결문(약 3만 5천 건). PC 보관본에서 검색한다.
-  보관본은 Claude를 켤 때 7일마다 자동으로 확인해 바뀌었으면(또는 30일마다) 다시 받는다. 사용자에게 수동 갱신을 권할 필요 없다.
+- 산재 판례: 근로복지공단이 당사자인 산재 소송 판결문(약 3만 5천 건).
+보관본은 Claude를 켤 때 7일마다 자동으로 확인해 바뀌었으면(또는 30일마다) 다시 받는다. 사용자에게 수동 갱신을 권할 필요 없다.
+질병판정서·심사결정서 보관본을 아직 받지 않았으면(설치·업데이트 직후 몇 분) 공단 서버 검색으로 대신하고, 결과에 그렇게 적힌다.
 (산재보험재심사위원회 재결·행정심판 재결은 korean-law MCP의 search_decisions(domain='iaciac'·'admin_appeal')로 찾는다.)
+
+단어 검색 요령(사용자는 사건번호가 아니라 평소 쓰는 말로 찾는다):
+1. 같은 것을 문서마다 다른 말로 적는다. 사용자가 쓴 말을 같은 뜻의 다른 말(의학용어·한자어·직종명)로 넓혀 | 로 묶어 검색한다.
+   예: 무릎 → 무릎|슬관절|반월상|반달연골 / 어깨 → 어깨|견관절|회전근개 / 허리 → 허리|요추|추간판 /
+       형틀목수 → 형틀목수|형틀목공|거푸집 / 급식 조리 → 급식|조리실무사|조리원|조리사
+   띄어 쓴 묶음끼리는 '모두 포함'이다. 띄어쓰기 차이는 무시된다('형틀 목수' = '형틀목수').
+2. 질병판정서에서 특정 부위·질병 '사건'을 찾을 때는 keywords 가 아니라 diagnosis(신청 상병 한정)에 넣는다.
+   keywords(본문 전체)는 과거 병력·다른 부위 언급까지 걸려서, 예컨대 본문에 '슬관절'이 스친 허리 사건이 섞인다.
+   예: 형틀목수의 무릎 사건 → keywords="형틀목수|형틀목공|거푸집", diagnosis="무릎|슬관절|반월상|반달연골"
+3. 결과 머리의 '심의결과별 건수'는 같은 조건의 전체 분포다. 인정·불인정 양쪽을 함께 보고, 한쪽만 골라 일반화하지 않는다.
+   결과는 판정번호 연도가 최신인 것부터 나온다. 건수가 많으면 page 를 넘기거나 조건을 더한다.
 
 인용 원칙(할루시네이션 방지):
 1. 판정서·결정서·판결문 문장을 인용할 때는 먼저 verify_quote 로 원문과 글자 대조를 하고, 일치한 문장만 따옴표로 인용한다.
@@ -92,7 +105,7 @@ INSTRUCTIONS = """근로복지공단 공개 자료 3종을 조회한다.
 mcp = MCPServer(name="comwel", instructions=INSTRUCTIONS)
 _client = ComwelClient()
 _store = Store()
-_scan_cache: OrderedDict[tuple, tuple[list[dict[str, str]], bool, int]] = OrderedDict()
+_scan_cache: OrderedDict[object, object] = OrderedDict()   # 최근 검색 결과(쪽 넘김용)
 _scan_lock = threading.Lock()   # Claude가 도구를 동시에 여러 개 부르면 서로 다른 스레드에서 실행된다
 
 
@@ -119,96 +132,210 @@ def _clamp(size: int, page: int) -> tuple[int, int]:
 
 
 # ── 결정서류 공통 ───────────────────────────────────────────
-def _fmt_case(svc: str, no: int, r: dict[str, str], terms: list[str]) -> str:
-    """결정서 한 건을 목록 형식으로."""
-    c = CASES[svc]
-    lines = [
-        f"### {no}. {c['number']} {r.get('accnum', '')}",
-        f"- {c['kinda']}: {r.get('kinda', '')} | {c['kindc']}: {r.get('kindc', '')} | "
-        f"{c['kindb']}: {r.get('kindb', '')} | {c['title']}: {r.get('title', '')}",
-    ]
-    for s in snippets(r.get("noncontent", "") or r.get("content", ""), terms):
-        lines.append(f"- 발췌: {s}")
-    return "\n".join(lines)
+@dataclass(frozen=True)
+class CaseQuery:
+    """결정서 검색 조건 한 벌(검색 결과를 잠시 보관할 때 열쇠로도 쓴다)."""
+
+    svc: str
+    groups: tuple[tuple[str, ...], ...] = ()         # 본문: 묶음 안은 '또는', 묶음끼리는 '그리고'
+    excludes: tuple[str, ...] = ()                   # 본문에 있으면 뺀다
+    head_groups: tuple[tuple[str, ...], ...] = ()    # 주문(신청 상병)에만 적용
+    head_excludes: tuple[str, ...] = ()
+    title: str = ""                                  # 업종·사건명 일부
+    kinda: str = ""
+    kindb: str = ""
+    kindc: str = ""
+    year_from: int = 0
+    year_to: int = 0
+
+    @property
+    def api_filters(self) -> dict[str, str]:
+        """공단 서버에 넘기는 분류 조건."""
+        return {"kinda": self.kinda, "kindb": self.kindb, "kindc": self.kindc}
 
 
-def _scan_cases(svc: str, includes: list[str], excludes: list[str], title_q: str,
-                filters: dict[str, str]) -> tuple[list[dict[str, str]], bool, int]:
-    """여러 단어·제외어·제목 조건 검색: 가장 드문 낱말로 공단 서버에서 받은 뒤 PC에서 나머지 조건으로 거른다.
-
-    돌려주는 값: (걸러진 결과, 일부만 훑었는지, 훑은 건수)
-    """
-    key = (svc, tuple(includes), tuple(excludes), title_q, tuple(sorted(filters.items())))
+def _cached(key: object, loader: Callable[[], Any]) -> Any:
+    """검색 결과를 최근 8개까지 잠시 보관한다(쪽을 넘길 때 다시 훑지 않도록)."""
     with _scan_lock:
         if key in _scan_cache:
             _scan_cache.move_to_end(key)
             return _scan_cache[key]
-
-    if includes:
-        counts = {t: _client.case_count(svc, cq=t, tq=title_q, **filters) for t in includes}
-        api_args = {"cq": min(counts, key=counts.get)}
-    else:  # 제목 검색어만 + 제외어
-        api_args = {"tq": title_q}
-    collected: list[dict[str, str]] = []
-    page = 1
-    total = None
-    while len(collected) < SCAN_LIMIT:
-        total, items = _client.case_page(svc, page, SCAN_PAGE, **api_args, **filters)
-        collected.extend(items)
-        if not items or len(collected) >= total:
-            break
-        page += 1
-    partial = total is not None and total > len(collected)
-
-    result = [
-        r for r in collected
-        if matches(compact(r.get("noncontent", "")), includes, excludes)
-        and (not title_q or compact(title_q) in compact(r.get("title", "")))
-    ]
-    _store.save_cases(svc, result)
-    value = (result, partial, len(collected))
+    value = loader()
     with _scan_lock:
         _scan_cache[key] = value
-        if len(_scan_cache) > 5:
+        while len(_scan_cache) > 8:
             _scan_cache.popitem(last=False)
     return value
 
 
-def _search_cases(svc: str, keywords: str, title_q: str, filters: dict[str, str],
-                  page: int, size: int) -> str:
-    """결정서 검색 공통 처리."""
+def _one_line(text: str, limit: int) -> str:
+    """여러 줄 글을 한 줄로 줄여 limit 자까지만."""
+    line = WHITESPACE.sub(" ", text or "").strip()
+    return line if len(line) <= limit else line[:limit] + "…"
+
+
+def _fmt_case(svc: str, no: int, r: dict, terms: list[str]) -> str:
+    """결정서 한 건을 목록 형식으로(분류 + 주문 + 검색어 주변 발췌)."""
+    c = CASES[svc]
+    accnum = r.get("accnum", "")
+    content = r.get("noncontent", "") or r.get("content", "")
+    year = case_year(svc, accnum) if svc == "jilbyeong" else None
+    lines = [
+        f"### {no}. {c['number']} {accnum}" + (f" ({year}년 판정번호)" if year else ""),
+        f"- {c['kinda']}: {r.get('kinda', '')} | {c['kindc']}: {r.get('kindc', '')} | "
+        f"{c['kindb']}: {r.get('kindb', '')} | {c['title']}: {r.get('title', '')}",
+    ]
+    order = _one_line(order_text(content), 300)
+    if order:
+        lines.append(f"- 주문: {order}")
+    if terms:
+        for s in snippets(content, terms):
+            lines.append(f"- 발췌: {s}")
+    return "\n".join(lines)
+
+
+def _archive_status(svc: str) -> str:
+    """결정서 보관본 상태 한 줄."""
+    name = CASES[svc]["name"]
+    info = _store.archive_info(svc)
+    if info:
+        return f"{name} 보관본 기준: {info['at']} 내려받음, {info['count']:,}건"
+    if auto_update.lock_for(_store).is_locked():
+        return f"{name} 보관본을 받는 중입니다(몇 분). 다 받으면 PC 보관본 검색으로 바뀝니다."
+    return (f"{name} 보관본이 아직 없습니다. 다음에 Claude를 켤 때 자동으로 받습니다"
+            f"(지금 받으려면 update_precedents(source='{CASES[svc]['verify_name']}')).")
+
+
+def _local_ok(q: CaseQuery, r: dict[str, str]) -> bool:
+    """공단 서버에서 받은 한 건이 나머지 조건(PC에서 거르는 조건)에 맞는지."""
+    content = r.get("noncontent", "")
+    if not matches(fold(content), q.groups, list(q.excludes)):
+        return False
+    if q.title and fold(q.title) not in fold(r.get("title", "")):
+        return False
+    if (q.head_groups or q.head_excludes) and not matches(head_of(content), q.head_groups, list(q.head_excludes)):
+        return False
+    if q.year_from or q.year_to:
+        year = case_year(q.svc, r.get("accnum", "")) or 0
+        if (q.year_from and year < q.year_from) or (q.year_to and year > q.year_to):
+            return False
+    return True
+
+
+def _scan_remote(q: CaseQuery) -> tuple[list[dict[str, str]], bool, int]:
+    """(보관본이 없을 때) 가장 드문 묶음의 낱말로 공단 서버에서 받은 뒤 PC에서 나머지 조건으로 거른다.
+
+    돌려주는 값: (걸러진 결과, 일부만 훑었는지, 훑은 건수)
+    """
+    filters = q.api_filters
+    api_groups = [*q.groups, *q.head_groups]   # 주문에 있는 말은 본문에도 있다
+    if api_groups:
+        counts = [sum(_client.case_count(q.svc, cq=w, tq=q.title, **filters) for w in g) for g in api_groups]
+        calls: list[dict[str, str]] = [{"cq": w} for w in api_groups[counts.index(min(counts))]]
+    else:
+        calls = [{"tq": q.title}]
+    collected: dict[str, dict[str, str]] = {}
+    scanned, partial = 0, False
+    for api_args in calls:
+        page, got, total = 1, 0, None
+        while scanned < SCAN_LIMIT:
+            total, items = _client.case_page(q.svc, page, SCAN_PAGE, **api_args, **filters)
+            got += len(items)
+            scanned += len(items)
+            for r in items:
+                collected.setdefault(r.get("accnum", ""), r)
+            if not items or got >= total:
+                break
+            page += 1
+        if total is None or got < total:
+            partial = True
+    result = [r for r in collected.values() if _local_ok(q, r)]
+    result.sort(key=lambda r: (case_year(q.svc, r.get("accnum", "")) or 0, r.get("accnum", "")), reverse=True)
+    _store.save_cases(q.svc, result)
+    return result, partial, scanned
+
+
+def _search_remote(q: CaseQuery, page: int, size: int) -> tuple[int, list[dict[str, str]], bool, int]:
+    """(보관본이 없을 때) 공단 서버 검색. (총건수, 이 쪽의 결과, 일부만 훑었는지, 훑은 건수)."""
+    one_word = len(q.groups) == 1 and len(q.groups[0]) == 1 and not q.title
+    simple = not (q.excludes or q.head_groups or q.head_excludes or q.year_from or q.year_to)
+    if simple and (one_word or not q.groups):   # 공단 서버 검색 한 번으로 끝나는 경우
+        total, items = _client.case_page(
+            q.svc, page, size, cq=q.groups[0][0] if q.groups else "", tq=q.title, **q.api_filters)
+        _store.save_cases(q.svc, items)
+        return total, items, False, 0
+    rows, partial, scanned = _cached(("remote", q), lambda: _scan_remote(q))
+    return len(rows), rows[(page - 1) * size: page * size], partial, scanned
+
+
+def _search_cases(svc: str, keywords: str, title_q: str, filters: dict[str, str], page: int, size: int,
+                  diagnosis: str = "", year_from: int = 0, year_to: int = 0) -> str:
+    """결정서 검색 공통 처리. 보관본을 다 받았으면 PC에서, 아니면 공단 서버에서 찾는다."""
     c = CASES[svc]
     size, page = _clamp(size, page)
-    includes, excludes = parse_query(keywords)
-    filters = {k: v.strip() for k, v in filters.items()}
-    title_q = title_q.strip()
+    groups, excludes = parse_query(keywords)
+    head_groups, head_excludes = parse_query(diagnosis)
+    q = CaseQuery(
+        svc=svc, groups=tuple(tuple(g) for g in groups), excludes=tuple(excludes),
+        head_groups=tuple(tuple(g) for g in head_groups), head_excludes=tuple(head_excludes),
+        title=title_q.strip(), kinda=filters.get("kinda", "").strip(), kindb=filters.get("kindb", "").strip(),
+        kindc=filters.get("kindc", "").strip(), year_from=max(0, int(year_from or 0)), year_to=max(0, int(year_to or 0)))
+    info = _store.archive_info(svc)
+    notes: list[str] = []
     try:
-        direct = not excludes and (len(includes) == 1 and not title_q or not includes)
-        if direct:
-            total, items = _client.case_page(
-                svc, page, size, cq=includes[0] if includes else "", tq=title_q, **filters)
-            _store.save_cases(svc, items)
-            partial, scanned = False, 0
+        if info:
+            # 심의결과 조건은 빼고 훑는다 — 같은 조건에서 인정·불인정이 몇 건씩인지 함께 보여 주기 위해
+            wide = replace(q, kinda="")
+            pairs = _cached(("local", info.get("ts"), wide), lambda: _store.scan_cases(
+                svc, wide.groups, list(wide.excludes), head=wide.head_groups, head_excludes=list(wide.head_excludes),
+                title=wide.title, kindb=wide.kindb, kindc=wide.kindc,
+                year_from=wide.year_from or None, year_to=wide.year_to or None))
+            picked = [accnum for accnum, kinda in pairs if not q.kinda or kinda == q.kinda]
+            total = len(picked)
+            items: list[dict] = _store.get_cases(svc, picked[(page - 1) * size: page * size])
+            dist = Counter(kinda or "(빈칸)" for _, kinda in pairs)
+            if pairs:
+                scope = f"{c['kinda']} 조건을 뺀 전체 {len(pairs):,}건" if q.kinda else "같은 조건 전체"
+                notes.append(f"- {c['kinda']}별 건수({scope}): "
+                             + " · ".join(f"{k} {n:,}" for k, n in dist.most_common()))
+            if total > size:
+                notes.append(f"- 정렬: {'판정번호 연도' if svc == 'jilbyeong' else '사건번호'} 최신순, "
+                             f"전체 {-(-total // size):,}쪽")
+            if not items:
+                hint = ["검색 결과가 없습니다."]
+                if q.kinda and pairs:
+                    hint.append(f"{c['kinda']} 조건을 빼면 {len(pairs):,}건이 있습니다.")
+                elif page > 1 and total:
+                    hint.append(f"결과는 {-(-total // size):,}쪽까지입니다.")
+                else:
+                    hint.append("같은 뜻의 다른 말을 | 로 묶어 넓혀 보세요(예: 무릎|슬관절|반월상|반달연골).")
+                    if q.head_groups:
+                        hint.append("diagnosis(신청 상병) 조건을 keywords 로 옮기면 본문 언급까지 찾습니다.")
+                notes.append(" ".join(hint))
         else:
-            rows, partial, scanned = _scan_cases(svc, includes, excludes, title_q, filters)
-            total = len(rows)
-            items = rows[(page - 1) * size: page * size]
+            total, items, partial, scanned = _search_remote(q, page, size)
+            if partial:
+                notes.append(f"※ 조건에 맞는 후보가 많아 앞쪽 {scanned:,}건만 훑었습니다. 결과가 더 있을 수 있으니 "
+                             f"낱말을 더 구체적으로 하거나 분류 조건을 더해 주세요.")
+            if not items:
+                notes.append("검색 결과가 없습니다.")
+            notes.append(f"※ {c['name']} 보관본을 아직 다 받지 않아 공단 서버 검색으로 대신했습니다. 이 방식은 띄어쓰기를 "
+                         f"구분하고('형틀목수' ≠ '형틀 목수') 후보를 {SCAN_LIMIT:,}건까지만 훑습니다.")
     except ComwelApiError as exc:
         return f"조회 실패: {exc}"
 
     cond = ", ".join(f"{k} {v}" for k, v in (
-        ("검색어", keywords), (c["title_param"], title_q), (c["kinda"], filters.get("kinda", "")),
-        (c["kindc"], filters.get("kindc", "")), (c["kindb"], filters.get("kindb", ""))) if v)
-    head = [f"## {c['name']} 검색 결과: 총 {total:,}건 (조건: {cond or '없음'}) — {page}쪽"]
-    if partial:
-        head.append(f"※ 조건에 맞는 후보가 많아 앞쪽 {scanned:,}건만 훑었습니다. 결과가 더 있을 수 있으니 "
-                    f"낱말을 더 구체적으로 하거나 분류 조건을 더해 주세요.")
-    if not items:
-        head.append("검색 결과가 없습니다.")
+        ("검색어", keywords.strip()), ("신청 상병", diagnosis.strip()), (c["title_param"], q.title),
+        (c["kinda"], q.kinda), (c["kindc"], q.kindc), (c["kindb"], q.kindb),
+        ("연도", f"{q.year_from or ''}~{q.year_to or ''}" if q.year_from or q.year_to else "")) if v)
+    head = [f"## {c['name']} 검색 결과: 총 {total:,}건 (조건: {cond or '없음'}) — {page}쪽", *notes]
     start = (page - 1) * size
-    body = [_fmt_case(svc, start + i + 1, r, includes) for i, r in enumerate(items)]
-    tail = [f"\n{c['source']}",
+    terms = flat(groups)
+    body = [_fmt_case(svc, start + i + 1, r, terms) for i, r in enumerate(items)]
+    tail = [f"\n{c['source']}{', PC 보관본' if info else ''}", _archive_status(svc),
             f"원문 인용 전에는 verify_quote(source='{c['verify_name']}', ...)로 대조하세요."]
+    if svc == "jilbyeong":
+        tail.append("판정일은 목록에 없습니다(사건번호의 연도는 판정번호 연도). 공식 판정번호·판정일은 get_disease_ruling 으로 확인하세요.")
     if svc == "simsa":
         tail.append("※ 공개 심사결정서는 2017년 접수 사건 중 일부 구간(사건번호 20170006001~20170009097, 3,000건)뿐입니다. "
                     "2018년 이후 사건은 없으니 최근 경향으로 일반화하지 마세요. "
@@ -223,8 +350,11 @@ def _get_case(svc: str, case_number: str) -> str:
     c = CASES[svc]
     row = _store.get_case(svc, case_number)
     if not row:
-        return (f"{c['number']} {case_number} {c['name']}가 보관본에 없습니다. "
-                f"공단 API는 사건번호로 직접 찾는 기능이 없으니, {c['search_tool']} 로 먼저 검색해 주세요.")
+        if _store.archive_info(svc):
+            return (f"{c['number']} {case_number} {c['name']}가 보관본에 없습니다. 번호를 다시 확인하거나 "
+                    f"{c['search_tool']} 로 찾아 주세요(번호를 짐작해 넣지 말 것).")
+        return (f"{c['number']} {case_number} {c['name']}가 보관본에 없습니다. {_archive_status(svc)} "
+                f"그때까지는 {c['search_tool']} 로 먼저 검색한 것만 열 수 있습니다.")
     site_lines: list[str] = []
     if svc == "jilbyeong":
         meta, site_error = _jil_site_meta(row["accnum"])
@@ -301,50 +431,61 @@ def _find_case_for_quote(svc: str, case_number: str, quote: str) -> dict[str, st
 
 
 # ── 질병판정서 ─────────────────────────────────────────────
+KEYWORD_HELP = ("띄어 쓴 낱말은 모두 포함(그리고), 낱말|낱말 은 그중 하나만 있으면 됨(또는), \"구절\"은 한 덩어리, "
+                "-낱말은 제외. 띄어쓰기 차이는 무시('형틀 목수' = '형틀목수')")
+
+
 @_tool("질병판정서 검색")
 def search_disease_rulings(
-    keywords: Annotated[str, Field(description="본문 검색어. 띄어 쓴 낱말은 모두 포함(AND), \"구절\"은 한 덩어리, -낱말은 제외. 예: 조리흄 폐암 -흡연. 공단 서버는 띄어쓰기를 구분하므로 '조리흄'과 '조리 흄'처럼 두 표기를 각각 찾아볼 것")] = "",
+    keywords: Annotated[str, Field(description="본문 전체에서 찾을 말. " + KEYWORD_HELP + ". 같은 뜻의 다른 말을 | 로 묶어 넓힐 것. 예: 형틀목수|형틀목공|거푸집 쪼그려 -흡연. 직종·작업·유해요인처럼 본문 어디에 있어도 되는 말에 쓴다")] = "",
+    diagnosis: Annotated[str, Field(description="신청 상병(주문에 적힌 상병명)에 있어야 하는 말. 문법은 keywords 와 같다. 특정 부위·질병 사건만 찾을 때 쓴다(본문에 스친 언급은 빼 줌). 예: 무릎|슬관절|반월상|반달연골 / 회전근개 / 폐암|폐의 악성")] = "",
     industry: Annotated[str, Field(description="산재보험 사업종류 이름(일부만 써도 됨). 사업장 이름이 아님. 예: 음식 및 숙박업, 국가 및 지방자치단체의 사업(학교급식 등), 건축건설공사, 보건 및 사회복지사업, 도.소매. 학교·병원 같은 사업장 성격은 keywords로 찾을 것")] = "",
-    result: Annotated[str, Field(description="심의결과(정확히). 인정·불인정·일부인정·변경인정·보류·판정위이송")] = "",
+    result: Annotated[str, Field(description="심의결과(정확히). 인정·불인정·일부인정·변경인정·보류·판정위이송. 비워 두면 결과 머리에 심의결과별 건수가 함께 나온다")] = "",
     disease: Annotated[str, Field(description="질병구분(정확히). list_codes(source='판정서')로 확인. 예: 악성신생물(직업성 암 포함)")] = "",
-    job_type: Annotated[str, Field(description="직종유형(정확히). list_codes(source='판정서')로 확인. 예: 주방장 및 조리사")] = "",
+    job_type: Annotated[str, Field(description="직종유형(정확히). list_codes(source='판정서')로 확인. 예: 주방장 및 조리사. 분류가 거칠고 빈칸이 많으니 직종은 keywords 로 찾는 편이 낫다")] = "",
+    year_from: Annotated[int, Field(description="판정번호 연도 시작(예: 2020). 0이면 제한 없음. 판정일 연도와 1년쯤 다를 수 있음")] = 0,
+    year_to: Annotated[int, Field(description="판정번호 연도 끝(예: 2021). 0이면 제한 없음")] = 0,
     page: Annotated[int, Field(description="쪽 번호(1부터)")] = 1,
     size: Annotated[int, Field(description="한 쪽에 보일 건수(최대 50)")] = 10,
 ) -> str:
-    """근로복지공단 업무상질병판정위원회 질병판정서를 검색한다(공단 서버 실시간 조회).
+    """근로복지공단 업무상질병판정위원회 질병판정서(약 6만 건)를 PC 보관본에서 검색한다.
 
-    결과마다 판정위 사건번호·심의결과·질병구분·직종·업종(산재보험 사업종류)과 검색어 주변 원문 발췌를 보여 준다.
+    결과 머리에 같은 조건의 심의결과별 건수(인정·불인정 등)가 나오고, 건마다 판정위 사건번호·심의결과·질병구분·직종·
+    업종(산재보험 사업종류)·주문(신청 상병과 판정)·검색어 주변 원문 발췌를 판정번호 연도 최신순으로 보여 준다.
+    사용자가 평소 말로 물으면(예: '형틀목수 무릎 산재') 같은 뜻의 다른 말로 넓혀서
+    keywords="형틀목수|형틀목공|거푸집", diagnosis="무릎|슬관절|반월상|반달연골" 처럼 검색한다.
     전문은 get_disease_ruling, 인용 전 대조는 verify_quote 로 한다.
     ※ 검색 결과에는 판정일이 없다. 공식 판정번호·판정일은 get_disease_ruling 이 공단 공개 사이트에서 확인해 보여 준다.
     """
     return _search_cases("jilbyeong", keywords, industry,
-                         {"kinda": result, "kindb": job_type, "kindc": disease}, page, size)
+                         {"kinda": result, "kindb": job_type, "kindc": disease}, page, size,
+                         diagnosis=diagnosis, year_from=year_from, year_to=year_to)
 
 
 @_tool("질병판정서 전문 보기")
 def get_disease_ruling(
     case_number: Annotated[str, Field(description="판정위 사건번호(검색 결과에 나온 번호 그대로). 예: 240020210001542")],
 ) -> str:
-    """질병판정서 전문을 보여 준다. 공단 API에는 사건번호 조회 기능이 없어서, 이 MCP로 한 번 검색해 본 판정서만 열 수 있다."""
+    """질병판정서 전문을 PC 보관본에서 보여 주고, 공식 판정번호·판정일을 공단 공개 사이트에서 확인해 덧붙인다."""
     return _get_case("jilbyeong", case_number)
 
 
 # ── 심사결정서 ─────────────────────────────────────────────
 @_tool("심사결정서 검색")
 def search_review_decisions(
-    keywords: Annotated[str, Field(description="본문 검색어. 띄어 쓴 낱말은 모두 포함(AND), \"구절\"은 한 덩어리, -낱말은 제외. 예: 출퇴근 교통사고. 공단 서버는 띄어쓰기를 구분함")] = "",
+    keywords: Annotated[str, Field(description="본문 전체에서 찾을 말. " + KEYWORD_HELP + ". 예: 출퇴근|통근 교통사고")] = "",
     case_name: Annotated[str, Field(description="사건명 일부. 예: 요양급여, 유족급여, 장해등급, 휴업급여, 평균임금")] = "",
-    result: Annotated[str, Field(description="심사결과(정확히). 기각·취소·일부취소·각하·취하 (취소 = 청구인 주장 인정)")] = "",
+    result: Annotated[str, Field(description="심사결과(정확히). 기각·취소·일부취소·각하·취하 (취소 = 청구인 주장 인정). 비워 두면 결과 머리에 심사결과별 건수가 함께 나온다")] = "",
     claim_type: Annotated[str, Field(description="청구유형(정확히). list_codes(source='심사결정서')로 확인. 예: 최초요양, 유족급여, 장해급여지급, 휴업급여, 평균임금, 추가상병, 재요양")] = "",
     issue: Annotated[str, Field(description="쟁점유형(정확히). 근로자 여부 / 근무력·작업력 인정여부(근골격계, 질병) / 법리해석 / 사실관계(근로자, 적용관계 제외) / 업무상 과로 및 스트레스 인정여부(뇌·심혈관계) / 의학적 판단차이(과로·스트레스, 근무·작업력 판단 제외) / 적용관계")] = "",
     page: Annotated[int, Field(description="쪽 번호(1부터)")] = 1,
     size: Annotated[int, Field(description="한 쪽에 보일 건수(최대 50)")] = 10,
 ) -> str:
-    """근로복지공단 산재보험 심사청구 결정서를 검색한다(공단 서버 실시간 조회, 공개 3,000건).
+    """근로복지공단 산재보험 심사청구 결정서(공개 3,000건)를 PC 보관본에서 검색한다.
 
     심사청구는 공단 처분(요양·유족·장해 등 불승인)에 대한 소송 전 불복 절차다.
-    결과마다 심사사건번호·심사결과·쟁점유형·청구유형·사건명과 검색어 주변 원문 발췌를 보여 준다.
-    전문은 get_review_decision, 인용 전 대조는 verify_quote(source='심사결정서') 로 한다.
+    결과 머리에 같은 조건의 심사결과별 건수가 나오고, 건마다 심사사건번호·심사결과·쟁점유형·청구유형·사건명·주문과
+    검색어 주변 원문 발췌를 보여 준다. 전문은 get_review_decision, 인용 전 대조는 verify_quote(source='심사결정서') 로 한다.
     ※ 공개분은 2017년 접수 사건 중 사건번호 20170006001~20170009097 구간의 3,000건뿐이다. 2018년 이후 사건은 없다(최근 경향으로 일반화 금지).
     ※ 결정일 칸이 없다(본문에 적힌 날짜만 쓸 것). 다음 단계인 재심사 재결은 korean-law MCP(domain='iaciac')에서 찾는다.
     """
@@ -356,7 +497,7 @@ def search_review_decisions(
 def get_review_decision(
     case_number: Annotated[str, Field(description="심사사건번호(검색 결과에 나온 번호 그대로). 예: 20170006029")],
 ) -> str:
-    """심사결정서 전문을 보여 준다. 공단 API에는 사건번호 조회 기능이 없어서, 이 MCP로 한 번 검색해 본 결정서만 열 수 있다."""
+    """심사결정서 전문을 PC 보관본에서 보여 준다."""
     return _get_case("simsa", case_number)
 
 
@@ -377,15 +518,15 @@ def _precedent_status() -> str:
     info = _store.get_meta("precedent_sync")
     if not info or _store.precedent_count() == 0:
         if auto_update.lock_for(_store).is_locked():
-            return "판례 보관본을 처음 받는 중입니다(1~2분). 잠시 뒤 다시 검색해 주세요."
-        return "판례 보관본이 아직 없습니다. update_precedents 를 실행해 주세요."
+            return "판례 보관본을 처음 받는 중입니다(몇 분). 잠시 뒤 다시 검색해 주세요."
+        return "판례 보관본이 아직 없습니다. 다음에 Claude를 켤 때 자동으로 받습니다(지금 받으려면 update_precedents)."
     return (f"판례 보관본 기준: {info['at']} 내려받음, {info['count']:,}건\n"
             f"{auto_update.status_text(_store)}")
 
 
 @_tool("산재 판례 검색")
 def search_precedents(
-    keywords: Annotated[str, Field(description="판결문 본문 검색어. 띄어 쓴 낱말은 모두 포함(AND), \"구절\"은 한 덩어리, -낱말은 제외. 공백 차이는 무시. 예: 조리흄 폐암")] = "",
+    keywords: Annotated[str, Field(description="판결문 본문에서 찾을 말. " + KEYWORD_HELP + ". 같은 뜻의 다른 말을 | 로 묶어 넓힐 것. 예: 조리흄|조리 폐암|폐의 악성")] = "",
     result: Annotated[str, Field(description="판결결과(정확히). 기각·취소·일부취소·일부기각·각하·취하·파기환송")] = "",
     case_type: Annotated[str, Field(description="사건유형(정확히). 요양·유족·장해·휴업·평균임금·재요양·보험료 등")] = "",
     category: Annotated[str, Field(description="사고/질병 구분(정확히). 업무상질병·업무상사고·교통사고·퇴직후진단 등")] = "",
@@ -405,15 +546,15 @@ def search_precedents(
     if _store.precedent_count() == 0:
         return _precedent_status()
     size, page = _clamp(size, page)
-    includes, excludes = parse_query(keywords)
+    groups, excludes = parse_query(keywords)
     total, rows = _store.search_precedents(
-        includes, excludes, kinda=result.strip(), kindb=case_type.strip(), kindc=category.strip(),
+        groups, excludes, kinda=result.strip(), kindb=case_type.strip(), kindc=category.strip(),
         court=court.strip(), title=title.strip(), offset=(page - 1) * size, limit=size)
     cond = ", ".join(f"{k} {v}" for k, v in (
         ("검색어", keywords), ("판결결과", result), ("사건유형", case_type),
         ("구분", category), ("법원", court), ("사건명", title)) if v)
     head = f"## 산재 판례 검색 결과: 총 {total:,}건 (조건: {cond or '없음'}) — {page}쪽"
-    body = [_fmt_precedent((page - 1) * size + i + 1, dict(r), includes) for i, r in enumerate(rows)]
+    body = [_fmt_precedent((page - 1) * size + i + 1, dict(r), flat(groups)) for i, r in enumerate(rows)]
     if not rows:
         body = ["검색 결과가 없습니다."]
     tail = f"\n{SOURCE_PAN}\n{_precedent_status()}\n선고일은 get_precedent 로 확인하세요(짐작 금지). 인용 전 verify_quote(source='판례', ...)로 대조하세요."
@@ -497,10 +638,15 @@ def verify_message(text: str, quote: str) -> str:
 
 
 def _codes_with_counts(svc: str, kind: str) -> list[str]:
-    """분류 값과 건수(하루 동안 보관)."""
+    """(보관본이 없을 때) 공단 서버에서 받은 분류 값과 건수(하루 동안 보관)."""
     codes = _store.cached_codes(f"{svc}_{kind}", lambda: _client.case_codes(svc, kind))
     return _store.cached_codes(
         f"{svc}_{kind}_counts", lambda: [f"{v} {_client.case_count(svc, **{kind: v}):,}" for v in codes])
+
+
+def _archive_codes(svc: str, col: str) -> list[str]:
+    """보관본 기준 분류 값과 건수."""
+    return [f"{v if v not in (None, '') else '(빈칸)'} {n:,}" for v, n in _store.code_counts(svc, col)]
 
 
 @_tool("분류 값 목록")
@@ -521,21 +667,32 @@ def list_codes(
             lines.append(f"\n{_precedent_status()}")
             return "\n".join(lines)
 
+        svc = VERIFY_SOURCES[source]
+        local = bool(_store.archive_info(svc))
+        codes = (lambda kind: _archive_codes(svc, kind)) if local else (lambda kind: _codes_with_counts(svc, kind))
         if source == "심사결정서":
             lines = ["## 심사결정서 분류 값 — 건수 (공개 3,000건: 2017년 접수 사건 중 사건번호 20170006001~20170009097 구간)"]
             for kind, name in (("kinda", "심사결과(result)"), ("kindc", "쟁점유형(issue)"),
                                ("kindb", "청구유형(claim_type)")):
-                lines.append(f"\n### {name}\n" + "\n".join(f"- {c}" for c in _codes_with_counts("simsa", kind)))
+                lines.append(f"\n### {name}\n" + "\n".join(f"- {c}" for c in codes(kind)))
+            lines.append(f"\n{_archive_status(svc)}")
             return "\n".join(lines)
 
-        lines = ["## 질병판정서 분류 값"]
-        results = _store.cached_codes("jilbyeong_kinda", lambda: _client.case_codes("jilbyeong", "kinda"))
-        lines.append("\n### 심의결과(result)\n" + ", ".join(results))
-        lines.append("\n### 질병구분(disease) — 건수\n"
-                     + "\n".join(f"- {c}" for c in _codes_with_counts("jilbyeong", "kindc")))
-        jobs = _store.cached_codes("jilbyeong_kindb", lambda: _client.case_codes("jilbyeong", "kindb"))
-        lines.append(f"\n### 직종유형(job_type) — {len(jobs)}개\n" + ", ".join(jobs))
+        lines = ["## 질병판정서 분류 값 — 건수"]
+        if local:
+            lines.append("\n### 심의결과(result)\n" + ", ".join(codes("kinda")))
+            lines.append("\n### 질병구분(disease)\n" + "\n".join(f"- {c}" for c in codes("kindc")))
+            lines.append("\n### 판정번호 연도(year_from·year_to)\n" + ", ".join(codes("year")))
+            jobs = codes("kindb")
+            lines.append(f"\n### 직종유형(job_type) — {len(jobs)}개\n" + ", ".join(jobs))
+        else:
+            results = _store.cached_codes("jilbyeong_kinda", lambda: _client.case_codes("jilbyeong", "kinda"))
+            lines.append("\n### 심의결과(result)\n" + ", ".join(results))
+            lines.append("\n### 질병구분(disease)\n" + "\n".join(f"- {c}" for c in codes("kindc")))
+            jobs = _store.cached_codes("jilbyeong_kindb", lambda: _client.case_codes("jilbyeong", "kindb"))
+            lines.append(f"\n### 직종유형(job_type) — {len(jobs)}개\n" + ", ".join(jobs))
         lines.append("\n※ 공개 판정서에는 정신질환·자해(자살) 사건이 거의 없습니다.")
+        lines.append(_archive_status(svc))
         return "\n".join(lines)
     except ComwelApiError as exc:
         return f"조회 실패: {exc}"
@@ -613,7 +770,7 @@ def _save_simsa_pdf(no: str, folder) -> str:
     """심사결정서 1건 원문 출력본."""
     row = _store.get_case("simsa", no)
     if not row:
-        raise PdfError("보관본에 없습니다. search_review_decisions 로 먼저 검색한 결정서만 저장할 수 있습니다.")
+        raise PdfError("보관본에 없습니다. 심사사건번호를 확인하거나 search_review_decisions 로 찾아 주세요.")
     stem = pdf_export.safe_name("심사결정서", no, row["kinda"], row["title"], "원문출력본")
     path = pdf_export.unique_path(folder, stem)
     when = pdf_export.now_text()
@@ -688,31 +845,56 @@ def check_update() -> str:
     return "## comwel 버전 확인\n" + update_check.status_text(_store)
 
 
-@_tool("판례 보관본 지금 갱신", read_only=False)
-def update_precedents() -> str:
-    """산재 판례 PC 보관본을 지금 바로 공단 서버의 최신 자료로 통째로 새로 받는다(1~2분 걸림).
+UPDATE_SOURCES = {"판례": "precedent", "판정서": "jilbyeong", "심사결정서": "simsa"}
 
-    평소에는 필요 없다 — Claude를 켤 때 7일마다 자동으로 확인하고, 바뀌었으면(또는 30일마다) 자동으로 다시 받는다.
-    """
-    lock = auto_update.lock_for(_store)
-    if not lock.acquire():
-        return "자동 갱신이 이미 진행 중입니다(1~2분). 그동안 검색은 기존 보관본으로 계속됩니다."
+
+def _archive_count(name: str) -> int:
+    """보관본 건수."""
+    return _store.precedent_count() if name == "precedent" else _store.case_count(name)
+
+
+def _sync_now(name: str, lock: auto_update.FileLock) -> str:
+    """보관본 하나를 지금 받는다(잠금은 끝나면 푼다). 결과 한 줄."""
+    label = LABELS[name]
     try:
-        before = _store.precedent_count()
-        info = sync_precedents(_client, _store)
-        auto_update.record(_store, datetime.now(), "sync", f"수동 갱신 → {info['count']:,}건")
+        before = _archive_count(name)
+        info = sync_one(_client, Store(_store.path), name, heartbeat=lock.touch)   # 검색이 쓰는 연결과 따로 연다
+        auto_update.record(_store, datetime.now(), "sync", f"[{label}] 수동 갱신 → {info['count']:,}건")
+        return f"{label} 보관본 갱신 완료: {info['count']:,}건 (이전 {before:,}건, {info['at']})"
     except ComwelApiError as exc:
+        auto_update.record(_store, datetime.now(), "error", f"[{label}] 수동 갱신 실패(기존 보관본 유지): {exc}")
         return f"갱신 실패(기존 보관본 유지): {exc}"
     finally:
         lock.release()
-    return f"판례 보관본 갱신 완료: {info['count']:,}건 (이전 {before:,}건, {info['at']})"
 
 
-@_tool("판례 갱신 기록")
+@_tool("보관본 지금 갱신", read_only=False)
+def update_precedents(
+    source: Annotated[Literal["판례", "판정서", "심사결정서"], Field(description="다시 받을 보관본. '판례'(기본), '판정서'(질병판정서), '심사결정서'")] = "판례",
+) -> str:
+    """PC 보관본 하나를 지금 바로 공단 서버의 최신 자료로 통째로 새로 받는다.
+
+    평소에는 필요 없다 — Claude를 켤 때 7일마다 자동으로 확인하고, 바뀌었으면(또는 30일마다) 자동으로 다시 받는다.
+    판례(1~2분)·심사결정서(10초쯤)는 끝날 때까지 기다렸다가 결과를 돌려준다.
+    판정서는 4분 안팎이 걸려 뒤에서 받기 시작하고 바로 돌아온다. 결과는 precedent_update_log 로 확인한다.
+    """
+    name = UPDATE_SOURCES[source]
+    lock = auto_update.lock_for(_store)
+    if not lock.acquire():
+        return "자동 갱신이 이미 진행 중입니다(몇 분). 그동안 검색은 계속됩니다. 결과는 precedent_update_log 로 확인하세요."
+    if name != "jilbyeong":
+        return _sync_now(name, lock)
+    threading.Thread(target=_sync_now, args=(name, lock), name="comwel-manual-sync", daemon=True).start()
+    return ("질병판정서 보관본을 뒤에서 받기 시작했습니다(4분 안팎). 받는 동안에도 검색은 계속됩니다. "
+            "끝났는지는 precedent_update_log 로 확인하세요.")
+
+
+@_tool("보관본 갱신 기록")
 def precedent_update_log() -> str:
-    """판례 보관본 자동 갱신 기록(최근 30건)과 현재 상태를 보여 준다."""
+    """보관본(판례·질병판정서·심사결정서)의 현재 상태와 자동 갱신 기록(최근 30건)을 보여 준다."""
     history = _store.get_meta("precedent_check_log", [])
-    lines = ["## 판례 보관본 갱신 기록", _precedent_status(), ""]
+    lines = ["## 보관본 상태와 갱신 기록", _precedent_status(),
+             _archive_status("jilbyeong"), _archive_status("simsa"), ""]
     if not history:
         lines.append("아직 자동 확인 기록이 없습니다.")
     for h in reversed(history):

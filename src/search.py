@@ -18,36 +18,86 @@ def compact(text: str) -> str:
     return WHITESPACE.sub("", text or "")
 
 
-def parse_query(query: str) -> tuple[list[str], list[str]]:
-    """검색어를 (포함어 목록, 제외어 목록)으로 나눈다.
+def parse_query(query: str) -> tuple[list[list[str]], list[str]]:
+    """검색어를 (포함 묶음 목록, 제외어 목록)으로 나눈다.
 
-    - 띄어 쓴 낱말은 모두 들어 있어야 한다(AND).
+    - 띄어 쓴 낱말은 모두 들어 있어야 한다(AND). 각 낱말이 '묶음' 하나다.
+    - 낱말|낱말 은 같은 묶음이다. 그 가운데 하나만 있으면 된다(같은 뜻 다른 말: 무릎|슬관절|반월상).
     - "따옴표로 묶은 구절"은 한 덩어리로 찾는다.
     - -낱말 은 그 낱말이 든 문서를 뺀다.
     """
-    query = (query or "").replace("“", '"').replace("”", '"')
+    query = (query or "").replace("“", '"').replace("”", '"').replace("｜", "|")
+    query = re.sub(r"\s*\|\s*", "|", query)   # '무릎 | 슬관절' 처럼 띄어 써도 한 묶음
     try:
         tokens = shlex.split(query, posix=True)
     except ValueError:  # 따옴표 짝이 안 맞으면 그냥 띄어쓰기로 나눔
         tokens = query.replace('"', " ").split()
-    includes: list[str] = []
+    groups: list[list[str]] = []
     excludes: list[str] = []
     for tok in tokens:
         tok = tok.strip()
-        if not tok:
+        negative = tok.startswith("-") and len(tok) > 1
+        words = [w.strip() for w in (tok[1:] if negative else tok).split("|") if compact(w)]
+        if not words:
             continue
-        if tok.startswith("-") and len(tok) > 1:
-            excludes.append(tok[1:])
+        if negative:
+            excludes.extend(words)
         else:
-            includes.append(tok)
-    return includes, excludes
+            groups.append(words)
+    return groups, excludes
 
 
-def matches(text_compact: str, includes: list[str], excludes: list[str]) -> bool:
-    """공백을 뺀 본문이 검색 조건을 만족하는지."""
-    return all(compact(t) in text_compact for t in includes) and not any(
-        compact(t) in text_compact for t in excludes
+def as_groups(groups: list) -> list[list[str]]:
+    """낱말 목록(["가", "나"])으로 받아도 묶음 목록([["가"], ["나"]])으로 맞춘다."""
+    return [[g] if isinstance(g, str) else list(g) for g in groups]
+
+
+def flat(groups: list) -> list[str]:
+    """묶음 목록을 낱말 목록으로 편다(발췌 표시용)."""
+    return [w for g in as_groups(groups) for w in g]
+
+
+def fold(text: str) -> str:
+    """검색 비교용 글자열: 공백을 빼고 영문(A~Z)은 소문자로(MRI = mri)."""
+    return compact(text).encode("utf-8").lower().decode("utf-8")
+
+
+def matches(text_folded: str, groups: list, excludes: list[str]) -> bool:
+    """fold() 한 본문이 검색 조건을 만족하는지(묶음마다 하나 이상 포함, 제외어는 없음)."""
+    return all(any(fold(t) in text_folded for t in g) for g in as_groups(groups)) and not any(
+        fold(t) in text_folded for t in excludes
     )
+
+
+_QUOTE_MARKS = re.compile(r"[‘’'“”\"「『]")
+_ORDER_LIMIT = 1500   # 주문이 이보다 길면 형식이 다른 문서로 보고 앞부분만 쓴다
+_CLAIM_LIMIT = 600
+
+
+def order_text(content: str) -> str:
+    """결정서 본문의 '주문' 부분 원문(맨 앞 ~ '청구취지' 앞). 형식이 다르면 앞 400자."""
+    text = (content or "").lstrip("？? " + chr(9) + chr(13) + chr(10))
+    i = text.find("청구취지")
+    part = text[:i] if 0 < i <= _ORDER_LIMIT * 2 else text[:400]
+    part = part.strip()
+    return part[2:].strip() if part.startswith("주문") else part
+
+
+def head_of(content: str) -> str:
+    """상병 한정 검색에 쓰는 글(fold 한 것): 주문 + (주문에 상병명이 없으면) 신청내용.
+
+    판정서 주문은 대개 신청 상병명을 따옴표로 묶어 적는다("신청 상병 ‘…’은 업무상 질병으로 인정한다").
+    유족 사건처럼 주문에 상병명이 없는 경우("고인의 사망은 …")에는 상병명이 적힌 '신청내용' 부분을 더한다.
+    """
+    order = order_text(content)
+    head = fold(order)[:_ORDER_LIMIT]
+    if not _QUOTE_MARKS.search(order):
+        body = fold(content)
+        a = body.find("신청내용")
+        if a >= 0:
+            b = body.find("신청인주장", a)
+            head += body[a + 4: b if 0 < b - a <= _CLAIM_LIMIT else a + _CLAIM_LIMIT]
+    return head
 
 
 def _loose_pattern(term: str) -> re.Pattern[str]:

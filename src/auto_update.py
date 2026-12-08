@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""판례 보관본 자동 갱신 확인.
+"""보관본(판례·심사결정서·질병판정서) 자동 갱신 확인.
 
-MCP 서버가 켜질 때(= Claude를 켤 때) 뒤에서 한 번 실행된다.
+MCP 서버가 켜질 때(= Claude를 켤 때) 뒤에서 한 번 실행된다. 보관본마다 따로 판단한다.
+- 아직 받은 적이 없는 보관본은 바로 받는다(설치 때 건너뛴 경우, 새 버전에서 보관본이 늘어난 경우).
 - 마지막 확인 후 7일이 안 지났으면 아무것도 하지 않는다(공단 서버 호출 0번).
-- 7일이 지났으면 공단 서버에 판례 총건수만 묻는다(호출 1번).
-  건수가 보관본과 다르면 전체를 다시 받는다(호출 약 35번, 1~2분).
+- 7일이 지났으면 공단 서버에 총건수만 묻는다(보관본마다 호출 1번).
+  건수가 보관본과 다르면 전체를 다시 받는다(판례 약 35번·1~2분, 질병판정서 약 62번·4분 안팎, 심사결정서 3번).
 - 마지막으로 전체를 받은 지 30일이 지났으면 건수와 상관없이 다시 받는다
   (API에 날짜 칸이 없어, 건수는 같고 내용만 고쳐진 경우를 알아낼 방법이 없기 때문).
 - 받는 동안에도 검색은 기존 보관본으로 계속된다(WAL). 실패하면 기존 보관본을 그대로 두고 하루 뒤 다시 시도한다.
@@ -24,13 +25,15 @@ from typing import Callable
 
 from api_client import ComwelApiError, ComwelClient
 from store import Store, now_text
-from sync_precedents import sync_precedents
+from sync_archives import ARCHIVES, LABELS, sync_one
 
 CHECK_INTERVAL = timedelta(days=7)    # 건수 확인 주기
 FORCE_INTERVAL = timedelta(days=30)   # 건수와 상관없이 다시 받는 주기
 RETRY_AFTER_ERROR = timedelta(days=1)
-LOCK_STALE = timedelta(minutes=30)    # 이보다 오래된 잠금 파일은 비정상 종료로 보고 지움
+LOCK_STALE = timedelta(minutes=10)    # 이보다 오래 소식이 없는 잠금 파일은 비정상 종료로 보고 지움(받는 쪽은 쪽마다 touch)
 LOG_LIMIT = 30
+BUSY_WAIT_SEC = 60.0                  # 잠겨 있으면 이만큼 기다렸다 다시 본다
+BUSY_RETRIES = 15                     # 최대 15번(끊긴 내려받기의 잠금은 10분 뒤 풀리므로 그 뒤에 이어받게 된다)
 DISABLE_ENV = "COMWEL_AUTO_UPDATE"
 
 
@@ -56,10 +59,10 @@ def parse_time(info: object) -> datetime | None:
 
 
 def decide(now: datetime, stored_count: int, last_sync: datetime | None, last_check: datetime | None,
-           api_total: Callable[[], int]) -> tuple[str, str]:
-    """할 일을 정한다. ('sync'=다시 받기 | 'none'=확인만 함 | 'skip'=아직 확인할 때 아님, 사유)
+           api_total: Callable[[], int], label: str = "판례") -> tuple[str, str]:
+    """보관본 하나의 할 일을 정한다. ('sync'=다시 받기 | 'none'=확인만 함 | 'skip'=아직 확인할 때 아님, 사유)
 
-    api_total 은 건수 확인이 필요할 때만 부른다.
+    stored_count 는 지난번에 다 받았을 때의 건수(받은 적이 없으면 0). api_total 은 건수 확인이 필요할 때만 부른다.
     """
     if stored_count == 0:
         return "sync", "보관본이 비어 있음"
@@ -69,7 +72,7 @@ def decide(now: datetime, stored_count: int, last_sync: datetime | None, last_ch
         return "sync", "30일 정기 갱신"
     total = api_total()
     if total != stored_count:
-        return "sync", f"공단 판례 건수 변경({stored_count:,} → {total:,})"
+        return "sync", f"공단 {label} 건수 변경({stored_count:,} → {total:,})"
     return "none", f"변경 없음({total:,}건)"
 
 
@@ -107,6 +110,17 @@ class FileLock:
                     pass
         return False
 
+    def touch(self, *_: object) -> None:
+        """아직 받는 중임을 알린다(잠금 파일 시각 갱신). 내려받기가 한 쪽 끝날 때마다 부른다.
+
+        내려받기가 도중에 강제로 끊기면 잠금 파일이 남는데, 소식이 10분 끊기면 다른 창이 그 잠금을 지우고 이어받는다.
+        """
+        if self.held:
+            try:
+                os.utime(self.path)
+            except OSError:
+                pass
+
     def release(self) -> None:
         """잠금을 푼다."""
         if self.held:
@@ -133,8 +147,27 @@ def record(store: Store, now: datetime, action: str, reason: str, next_ts: datet
     store.set_meta("precedent_check_log", history[-LOG_LIMIT:])
 
 
+def archive_state(store: Store, name: str) -> tuple[int, object]:
+    """보관본 하나의 (지난번에 다 받았을 때의 공단 건수, 내려받기 기록). 받은 적이 없으면 (0, None)."""
+    if name == "precedent":
+        return store.precedent_count(), store.get_meta("precedent_sync")
+    info = store.archive_info(name)
+    return (int(info.get("api_total") or info["count"]) if info else 0), info
+
+
+def api_total(client: ComwelClient, name: str) -> int:
+    """공단 서버의 현재 총건수(호출 1번)."""
+    if name == "precedent":
+        return client.precedent_page(1, 1)[0]
+    return client.case_page(name, 1, 1)[0]
+
+
 def run_auto_update(client: ComwelClient, store: Store, now: datetime | None = None) -> tuple[str, str]:
-    """자동 갱신 확인을 한 번 실행한다. (할 일, 사유)를 돌려준다."""
+    """자동 갱신 확인을 한 번 실행한다(보관본 3종을 차례로). (할 일, 사유)를 돌려준다.
+
+    할 일은 가장 무거운 것 하나로 요약한다: error > sync > none > skip.
+    한 보관본이 실패해도 나머지는 계속 확인한다(예: 그 API만 활용신청을 하지 않은 경우).
+    """
     if os.environ.get(DISABLE_ENV, "1").strip() == "0":
         return "off", f"{DISABLE_ENV}=0 으로 꺼져 있음"
     now = now or datetime.now()
@@ -142,36 +175,53 @@ def run_auto_update(client: ComwelClient, store: Store, now: datetime | None = N
     if not lock.acquire():
         return "busy", "다른 Claude 창에서 갱신 중"
     try:
-        last_sync = parse_time(store.get_meta("precedent_sync"))
         checked = parse_time(store.get_meta("precedent_check"))
-        last_check = max((t for t in (last_sync, checked) if t), default=None)
-        action, reason = decide(now, store.precedent_count(), last_sync, last_check,
-                                lambda: client.precedent_page(1, 1)[0])
-        if action == "skip":
-            return action, reason
-        if action == "sync":
-            log(f"판례 보관본을 다시 받습니다 — {reason}")
-            info = sync_precedents(client, store)
-            reason = f"{reason} → {info['count']:,}건으로 갱신"
-        record(store, now, action, reason)
-        log(reason)
-        return action, reason
-    except ComwelApiError as exc:
-        # 기존 보관본은 그대로. 하루 뒤 다시 시도하도록 확인 시각을 앞당겨 적는다
-        reason = f"실패(기존 보관본 유지): {exc}"
-        record(store, now, "error", reason, next_ts=now - CHECK_INTERVAL + RETRY_AFTER_ERROR)
-        log(reason)
-        return "error", reason
+        done: list[tuple[str, str]] = []
+        for name in ARCHIVES:
+            label = LABELS[name]
+            try:
+                stored, info = archive_state(store, name)
+                last_sync = parse_time(info)
+                last_check = max((t for t in (last_sync, checked) if t), default=None)
+                action, reason = decide(now, stored, last_sync, last_check,
+                                        lambda: api_total(client, name), label)
+                if action == "skip":
+                    continue
+                if action == "sync":
+                    log(f"{label} 보관본을 받습니다 — {reason}")
+                    result = sync_one(client, store, name, heartbeat=lock.touch)
+                    reason = f"{reason} → {result['count']:,}건으로 갱신"
+            except ComwelApiError as exc:
+                action, reason = "error", f"실패(기존 보관본 유지): {exc}"
+            done.append((action, f"[{label}] {reason}"))
+            log(done[-1][1])
+        if not done:
+            return "skip", "마지막 확인 후 7일이 지나지 않음"
+        failed = any(a == "error" for a, _ in done)
+        for i, (action, reason) in enumerate(done):
+            # 실패가 있으면 하루 뒤 다시 시도하도록 확인 시각을 앞당겨 적는다
+            retry = now - CHECK_INTERVAL + RETRY_AFTER_ERROR if failed and i == len(done) - 1 else None
+            record(store, now, action, reason, next_ts=retry)
+        overall = next(a for a in ("error", "sync", "none") if any(a == x for x, _ in done))
+        return overall, " / ".join(r for _, r in done)
     finally:
         lock.release()
 
 
 def start_background(store_path: str, delay_sec: float = 5.0) -> threading.Thread:
-    """서버 시작을 늦추지 않도록 별도 스레드에서 자동 갱신 확인을 실행한다."""
+    """서버 시작을 늦추지 않도록 별도 스레드에서 자동 갱신 확인을 실행한다.
+
+    잠겨 있으면(다른 창이 받는 중이거나, 설치 점검처럼 서버가 잠깐 떴다 꺼지면서 내려받기가 끊겨 잠금이 남은 경우)
+    1분마다 다시 본다. 그러지 않으면 받지 못한 자료가 다음에 Claude를 켤 때까지 그대로 남는다.
+    """
     def worker() -> None:
+        """잠시 기다렸다 자동 갱신을 확인한다(잠겨 있으면 1분마다 다시)."""
         time.sleep(delay_sec)
         try:
-            run_auto_update(ComwelClient(), Store(store_path))
+            for _ in range(BUSY_RETRIES + 1):
+                if run_auto_update(ComwelClient(), Store(store_path))[0] != "busy":
+                    break
+                time.sleep(BUSY_WAIT_SEC)
         except Exception as exc:  # 자동 갱신 문제로 서버가 죽으면 안 됨
             log(f"예상하지 못한 오류(무시하고 계속): {exc!r}")
 
@@ -185,12 +235,16 @@ def status_text(store: Store, now: datetime | None = None) -> str:
     if os.environ.get(DISABLE_ENV, "1").strip() == "0":
         return "자동 갱신: 꺼짐"
     if lock_for(store).is_locked():
-        return "자동 갱신: 지금 최신 판례를 받는 중(1~2분, 검색은 기존 보관본으로 계속됨)"
+        return "자동 갱신: 지금 최신 자료를 받는 중(몇 분 걸림, 검색은 계속됨)"
     now = now or datetime.now()
-    last_sync = parse_time(store.get_meta("precedent_sync"))
     chk = store.get_meta("precedent_check")
     checked = parse_time(chk)
-    last_check = max((t for t in (last_sync, checked) if t), default=None)
+    states = [archive_state(store, name) for name in ARCHIVES]
+    if any(stored == 0 for stored, _ in states):
+        return "자동 갱신: 아직 받지 않은 자료가 있어, 다음에 Claude를 켤 때 받음"
+    # 보관본마다 '마지막 확인'은 (자기 내려받기 시각, 공통 확인 시각) 중 늦은 쪽이고, 그중 가장 이른 것이 다음 확인을 정한다
+    checks = [max(times) for times in ([t for t in (parse_time(info), checked) if t] for _, info in states) if times]
+    last_check = min(checks) if checks else None
     if not last_check:
         return "자동 갱신: 다음에 Claude를 켤 때 확인"
     nxt = last_check + CHECK_INTERVAL

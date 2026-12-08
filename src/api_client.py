@@ -16,6 +16,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from typing import Callable, TypeVar
+
+T = TypeVar("T")
 
 JILBYEONG_BASE = "https://apis.data.go.kr/B490001/jilbyeongPstateInfoService/"
 PRECEDENT_BASE = "https://apis.data.go.kr/B490001/sjbPrecedentInfoService/"
@@ -60,7 +63,34 @@ CASE_SERVICES: dict[str, dict[str, object]] = {
 
 
 class ComwelApiError(Exception):
-    """API 호출 실패(인증키 오류, 서버 오류, 통신 오류 등)."""
+    """API 호출 실패(인증키 오류, 서버 오류, 통신 오류 등).
+
+    transient=True 는 잠시 뒤 다시 하면 될 수 있는 실패(통신 오류·서버 일시 오류)다.
+    인증키·활용신청·호출 한도 문제처럼 기다려도 풀리지 않는 실패는 False 다.
+    """
+
+    transient = False
+
+
+PATIENT_WAITS = (10.0, 30.0, 60.0)   # 전체 내려받기에서 한 쪽이 일시 오류로 실패했을 때 기다리는 시간(초)
+
+
+def patiently(fetch: Callable[[], T], beat: Callable[[], object] | None = None) -> T:
+    """전체 내려받기용: 일시 오류면 10초·30초·60초를 기다렸다 다시 부른다(그래도 실패하면 그 오류를 그대로 낸다).
+
+    보관본 하나를 받으려면 수십 번을 연달아 불러야 해서, 한 번의 일시 오류(HTTP 500 등)로 전체가 무산되지 않게 한다.
+    검색처럼 사용자가 기다리는 호출에는 쓰지 않는다. beat 는 기다리기 전에 부르는 '아직 받는 중' 신호다.
+    """
+    for wait in (*PATIENT_WAITS, None):
+        try:
+            return fetch()
+        except ComwelApiError as exc:
+            if wait is None or not exc.transient:
+                raise
+            if beat:
+                beat()
+            time.sleep(wait)
+    raise AssertionError("여기에 올 수 없음")
 
 
 def load_service_key() -> str:
@@ -103,7 +133,9 @@ def _request(url: str) -> ET.Element:
             last_error = exc
             time.sleep(1.5 * (attempt + 1))
     else:
-        raise ComwelApiError(f"API 통신 실패: {last_error}")
+        error = ComwelApiError(f"API 통신 실패: {last_error}")
+        error.transient = True
+        raise error
 
     # 인증키 오류 등은 별도 형식으로 온다
     if root.tag == "OpenAPI_ServiceResponse":

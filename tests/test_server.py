@@ -159,3 +159,99 @@ def test_save_pdf_stops_when_no_browser(env: FakeClient, tmp_path: Path, monkeyp
     monkeypatch.setattr(pdf_export, "pause", lambda: None)
     out = server.save_pdf("심사결정서", ["20170000001", "20170000002"], folder=str(tmp_path / "out"))
     assert out.count("[실패]") == 1 and "Edge 또는 Chrome" in out
+
+
+# ── PC 보관본 검색(질병판정서·심사결정서를 다 받은 뒤) ──────────────
+def ruling(no: str, order: str, body: str, kinda: str = "인정", title: str = "건축건설공사") -> dict[str, str]:
+    """주문·신청내용을 갖춘 가짜 판정서."""
+    return {"accnum": no, "kinda": kinda, "kindb": "", "kindc": "근골격계질환(척추질환 제외)", "title": title,
+            "noncontent": f"주문\n\t{order}\n\t청구취지\n\t…\n\t신청내용\n\t{body}\n\t신청인주장\n\t…"}
+
+
+ARCHIVE = [
+    ruling("540020210000001", "신청 상병 ‘우측 슬관절 반월상 연골 파열’은 업무상 질병으로 인정한다.", "형틀 목공으로 20년. 쪼그려 앉는 작업."),
+    ruling("540020200000002", "신청 상병 ‘요추 추간판 탈출증’은 인정하지 않는다.", "형틀목수. 과거 슬관절 치료력.", kinda="불인정"),
+    ruling("540020190000003", "신청 상병 “양측 무릎 관절증”은 인정한다.", "조리원으로 근무.", title="음식 및 숙박업"),
+    ruling("540020210000004", "신청 상병 ‘좌측 무릎 관절증’은 인정하지 않는다.", "거푸집 해체공.", kinda="불인정"),
+]
+
+
+@pytest.fixture()
+def archived(env: FakeClient) -> FakeClient:
+    """질병판정서 보관본을 다 받은 상태."""
+    server._store.save_cases("jilbyeong", ARCHIVE, sync_id="s1")
+    server._store.set_meta("jilbyeong_sync", {"at": "2026. 12. 8. 10:00", "ts": "2026-12-08T10:00:00",
+                                              "count": len(ARCHIVE), "api_total": len(ARCHIVE)})
+    return env
+
+
+def test_archive_search_uses_no_api_and_ignores_spacing(archived: FakeClient) -> None:
+    """보관본이 있으면 공단 서버를 부르지 않고, 띄어쓰기·같은 뜻 말을 넘어 찾는다."""
+    out = server.search_disease_rulings(keywords="형틀목수|형틀목공|거푸집")
+    assert "총 3건" in out and archived.calls == []
+    assert "심의결과별 건수(같은 조건 전체): 불인정 2 · 인정 1" in out
+    assert out.index("540020210000004") < out.index("540020210000001") < out.index("540020200000002")   # 최신순
+    assert "주문: 신청 상병 ‘우측 슬관절 반월상 연골 파열’은" in out and "PC 보관본" in out
+    assert "공단 서버 검색으로 대신" not in out
+
+
+def test_archive_search_diagnosis_limits_to_claimed_disease(archived: FakeClient) -> None:
+    """상병 한정: 본문에 '슬관절'이 스쳤을 뿐인 허리 사건은 나오지 않는다."""
+    body = server.search_disease_rulings(keywords="형틀목수|형틀목공|거푸집 무릎|슬관절")
+    assert "총 3건" in body and "540020200000002" in body
+    out = server.search_disease_rulings(keywords="형틀목수|형틀목공|거푸집", diagnosis="무릎|슬관절|반월상")
+    assert "총 2건" in out and "540020200000002" not in out and "신청 상병 무릎|슬관절|반월상" in out
+
+
+def test_archive_search_result_filter_keeps_distribution(archived: FakeClient) -> None:
+    """심의결과로 골라도, 같은 조건의 인정·불인정 건수는 함께 보여 준다."""
+    out = server.search_disease_rulings(diagnosis="무릎|슬관절", result="인정")
+    assert "총 2건" in out and "540020210000004" not in out
+    assert "심의결과 조건을 뺀 전체 3건): 인정 2 · 불인정 1" in out
+    none = server.search_disease_rulings(diagnosis="추간판", result="인정")
+    assert "총 0건" in none and "심의결과 조건을 빼면 1건이 있습니다" in none
+
+
+def test_archive_search_paging_year_and_empty_hint(archived: FakeClient) -> None:
+    """쪽 넘김·연도 조건·결과 없을 때 안내."""
+    p1 = server.search_disease_rulings(size=3)
+    p2 = server.search_disease_rulings(size=3, page=2)
+    assert "총 4건" in p1 and "전체 2쪽" in p1 and "### 4. 판정위 사건번호 540020190000003 (2019년 판정번호)" in p2
+    assert "총 1건" in server.search_disease_rulings(year_from=2020, year_to=2020)
+    assert "총 1건" in server.search_disease_rulings(industry="음식")
+    empty = server.search_disease_rulings(diagnosis="손목")
+    assert "총 0건" in empty and "| 로 묶어 넓혀" in empty and "keywords 로 옮기면" in empty
+
+
+def test_archive_get_any_ruling_and_codes(archived: FakeClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """검색해 본 적 없는 번호도 열 수 있고, 분류 값은 보관본에서 센다."""
+    monkeypatch.setattr(pdf_export, "jil_meta", lambda no: None)
+    out = server.get_disease_ruling("540020190000003")
+    assert "조리원으로 근무" in out
+    missing = server.get_disease_ruling("540020199999999")
+    assert "보관본에 없습니다" in missing and "짐작" in missing
+    assert "[일치]" in server.verify_quote("판정서", "540020200000002", "과거 슬관절 치료력")
+    codes = server.list_codes("판정서")
+    assert "불인정 2" in codes and "2021 2" in codes and archived.calls == []
+
+
+def test_update_precedents_source_builds_archive(env: FakeClient) -> None:
+    """심사결정서 보관본을 지금 받으면, 그 뒤 검색은 보관본에서 한다."""
+    env.docs = [dict(doc(f"2017000{i:04d}", f"주문\n청구인의 심사청구를 기각한다.\n청구취지\n출퇴근 중 사고 {i}"), kinda="기각")
+                for i in range(6001, 6004)]
+    out = server.update_precedents(source="심사결정서")
+    assert "심사결정서 보관본 갱신 완료: 3건" in out
+    env.calls.clear()
+    found = server.search_review_decisions(keywords="출 퇴근|통근")
+    assert "총 3건" in found and env.calls == [] and "심사결과별 건수(같은 조건 전체): 기각 3" in found
+    log = server.precedent_update_log()
+    assert "심사결정서 보관본 기준" in log and "질병판정서 보관본이 아직 없습니다" in log and "[심사결정서] 수동 갱신" in log
+
+
+def test_fallback_says_so_and_supports_or_and_diagnosis(env: FakeClient) -> None:
+    """보관본이 없을 때: 공단 서버 검색으로 대신했다고 알리고, 묶음·상병 한정은 PC에서 걸러 준다."""
+    env.docs = ARCHIVE
+    out = server.search_disease_rulings(keywords="형틀목수|거푸집", diagnosis="무릎")
+    assert "총 1건" in out and "540020210000004" in out and "공단 서버 검색으로 대신" in out
+    cqs = {c[1].get("cq") for c in env.calls if c[0] == "page"}
+    assert cqs <= {"형틀목수", "거푸집", "무릎"} and cqs
