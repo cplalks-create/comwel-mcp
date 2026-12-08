@@ -1,7 +1,7 @@
 ﻿# comwel-mcp 설치 스크립트 (Windows)
 # 사용법: install.bat 을 더블클릭하면 이 파일이 실행됩니다.
 # 하는 일: ① 파이썬 확인 ② 필요한 패키지 설치 ③ 공공데이터포털 인증키 저장·확인
-#          ④ 산재 판례 전체 내려받기(약 1분) ⑤ Claude(데스크톱 앱 / Claude Code)에 등록
+#          ④ 판례·심사결정서·질병판정서 전체 내려받기 ⑤ Claude(데스크톱 앱 / Claude Code)에 등록
 param(
     [switch]$Yes,         # 묻지 않고 기본값으로 진행(기존 키 사용, 판례 받기)
     [switch]$NoRegister   # Claude 등록 단계 건너뛰기(시험용)
@@ -79,16 +79,16 @@ Write-Host '  세 API에 키가 등록되어 있는지 확인합니다...'
 if ($LASTEXITCODE -ne 0) { Stop-Install '인증키 확인에 실패했습니다. 위 안내를 확인한 뒤 다시 실행해 주세요.' }
 Write-Ok '인증키 확인'
 
-# ④ 판례 내려받기 ----------------------------------------------------------
-Write-Step 4 '산재 판례 전체 내려받기(약 3만 5천 건, 1~2분, 저장 공간 약 500MB)'
+# ④ 자료 내려받기 ----------------------------------------------------------
+Write-Step 4 '판례·심사결정서·질병판정서 전체 내려받기(약 10만 건, 5~6분, 저장 공간 약 850MB)'
 $db = Join-Path $Root 'data\comwel.sqlite'
 $doSync = $true
-if (Test-Path $db) { $doSync = Ask-YesNo '이미 받은 판례가 있습니다. 최신으로 다시 받을까요?' $false }
+if (Test-Path $db) { $doSync = Ask-YesNo '이미 받은 자료가 있습니다. 최신으로 다시 받을까요?' $false }
 if ($doSync) {
-    & $Py -X utf8 (Join-Path $Root 'src\sync_precedents.py')
-    if ($LASTEXITCODE -ne 0) { Stop-Install '판례 내려받기에 실패했습니다. 잠시 뒤 다시 실행해 주세요.' }
+    & $Py -X utf8 (Join-Path $Root 'src\sync_archives.py')
+    if ($LASTEXITCODE -ne 0) { Write-Warn '받지 못한 자료가 있습니다. Claude를 켤 때 자동으로 다시 받으니 설치는 계속합니다.' }
 }
-Write-Ok '판례 보관본 준비'
+Write-Ok '보관본 준비(아직 받지 않은 자료는 Claude를 켤 때 자동으로 받습니다)'
 
 # ⑤ Claude 등록 -----------------------------------------------------------
 Write-Step 5 'Claude에 등록'
